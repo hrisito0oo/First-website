@@ -1,5 +1,6 @@
 using DiscoControlCentre.Helpers;
 using DiscoControlCentre.Models;
+using DiscoControlCentre.Services;
 
 namespace DiscoControlCentre.Forms;
 
@@ -143,6 +144,19 @@ public class MainForm : Form
 
         ServiceLocator.Simulation.Log           += AddLog;
         ServiceLocator.Simulation.EnergyUpdated += e => _energyDisplay = e;
+
+        ServiceLocator.Music.TrackChanged += t =>
+        {
+            Action fn = t.Mood switch
+            {
+                Mood.Chill   => SoundService.PlayChillTone,
+                Mood.BuildUp => SoundService.PlayBuildUpTone,
+                Mood.Peak    => SoundService.PlayPeakTone,
+                Mood.Drop    => SoundService.PlayDropTone,
+                _            => SoundService.PlayChillTone
+            };
+            fn();
+        };
     }
 
     private void OpenForm(Form f)

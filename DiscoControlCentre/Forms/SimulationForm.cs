@@ -6,522 +6,520 @@ namespace DiscoControlCentre.Forms;
 
 public class SimulationForm : Form
 {
-    private readonly GraphService      _gs  = ServiceLocator.Graph;
-    private readonly MusicMixerService _ms  = ServiceLocator.Music;
-    private readonly SimulationService _sim = ServiceLocator.Simulation;
+    private readonly GraphService       _gs  = ServiceLocator.Graph;
+    private readonly MusicMixerService  _ms  = ServiceLocator.Music;
+    private readonly SimulationService  _sim = ServiceLocator.Simulation;
 
-    // ─── Controls ─────────────────────────────────────────────────────────────
+    // ── Controls ──────────────────────────────────────────────────────────────
     private PictureBox _pbGraph   = null!;
     private PictureBox _pbEnergy  = null!;
-    private ListBox    _lbLog     = null!;
+    private PictureBox _pbFx      = null!;
     private Label      _lblEnergy = null!;
     private Label      _lblMood   = null!;
-    private Label      _lblTrack  = null!;
     private Label      _lblStatus = null!;
+    private ListBox    _logBox    = null!;
     private Button     _btnStart  = null!;
     private Button     _btnStop   = null!;
     private Button     _btnBFS    = null!;
     private Button     _btnDFS    = null!;
     private Button     _btnLight  = null!;
-    private Button     _btnCombos = null!;
-    private System.Windows.Forms.Timer _drawTimer = null!;
-    private System.Windows.Forms.Timer _simTimer  = null!;
+    private Button     _btnDrink  = null!;
+    private Button     _btnMoney  = null!;
+    private Button     _btnVIP    = null!;
+    private Label      _lblRev    = null!;
+    private System.Windows.Forms.Timer _renderTimer = null!;
+    private System.Windows.Forms.Timer _simTimer    = null!;
 
-    // ─── Animation state ─────────────────────────────────────────────────────
-    private readonly List<Particle> _particles = new();
-    private readonly Random         _rng       = new();
-    private float  _globalPulse;
-    private int    _shakeX, _shakeY;
-    private float  _shakeDecay;
-    private List<int> _bfsHighlight  = new();
-    private List<int> _dfsHighlight  = new();
-    private float   _highlightFade;
-    private bool    _showLightSeqs;
-    private List<Color[]> _lightSeqs = new();
-    private int     _lightSeqIdx;
+    // ── Animation state ───────────────────────────────────────────────────────
+    private readonly List<CrowdDot>  _dots       = new();
+    private readonly List<LightPulse> _pulses    = new();
+    private readonly List<(float x, float y, float vx, float vy, float alpha, Color c, string sym)> _particles = new();
+    private int[]?   _bfsOrder; int _bfsStep;
+    private int[]?   _dfsOrder; int _dfsStep;
+    private float    _shakeX, _shakeY;
+    private int      _shakeTick;
+    private bool     _flash; Color _flashC; int _flashTick;
+    private float    _revenue;
+    private int      _highlightZone = -1;
+    private readonly Random _rng = new();
+
+    record CrowdDot (int ZoneId, float X, float Y, float Vx, float Vy, Color C);
+    record LightPulse(float X, float Y, float R, float MaxR, Color C, float Alpha);
 
     public SimulationForm()
     {
+        ThemeHelper.ApplyDarkForm(this);
+        Text = "Simulation – Real-Time Club";
+        Size = new Size(1060, 760);
+        StartPosition = FormStartPosition.CenterScreen;
         BuildUI();
-        SeedParticles();
-        _drawTimer.Start();
+        SeedDots();
+
+        _sim.Log += msg => { if (!IsDisposed) Invoke(() => AddLog(msg)); };
+        _sim.EnergyUpdated += _ => { };
+
+        _renderTimer = new System.Windows.Forms.Timer { Interval = 30 };
+        _renderTimer.Tick += RenderTick;
+        _renderTimer.Start();
+
+        _simTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+        _simTimer.Tick += SimTick;
         _simTimer.Start();
-        _sim.Log           += AddLog;
-        _sim.EnergyUpdated += OnEnergyUpdated;
     }
 
-    // ─── Build UI ─────────────────────────────────────────────────────────────
+    // ── Layout ────────────────────────────────────────────────────────────────
     private void BuildUI()
     {
-        ThemeHelper.ApplyDarkForm(this);
-        Text          = "Simulation – Live Club View";
-        Size          = new Size(1100, 750);
-        StartPosition = FormStartPosition.CenterScreen;
+        var hdr = ThemeHelper.MakeLabel("REAL-TIME SIMULATION", 18f, FontStyle.Bold, ThemeHelper.Gold);
+        hdr.Bounds = new Rectangle(18, 8, 560, 34);
 
-        // ── Title ────────────────────────────────────────────────────────────
-        var lbl = ThemeHelper.MakeLabel("LIVE SIMULATION ENGINE", 16f, FontStyle.Bold, ThemeHelper.Cyan);
-        lbl.Bounds = new Rectangle(10, 6, 700, 30);
+        _lblStatus = ThemeHelper.MakeLabel("Stopped", 10f, FontStyle.Bold, ThemeHelper.TextLo);
+        _lblStatus.Bounds    = new Rectangle(640, 12, 400, 24);
+        _lblStatus.TextAlign = ContentAlignment.MiddleRight;
+        _lblStatus.AutoSize  = false;
 
-        _lblStatus = ThemeHelper.MakeLabel("● STOPPED", 10f, FontStyle.Bold, Color.OrangeRed);
-        _lblStatus.Bounds = new Rectangle(10, 38, 200, 22);
+        // Graph canvas
+        _pbGraph = new PictureBox { Bounds = new Rectangle(18, 50, 620, 480), BackColor = ThemeHelper.CardBg };
+        _pbGraph.Paint += PaintGraph;
 
-        _lblMood = ThemeHelper.MakeLabel("Mood: CHILL", 10f, FontStyle.Bold, ThemeHelper.Cyan);
-        _lblMood.Bounds = new Rectangle(160, 38, 180, 22);
+        // Energy strip
+        _pbEnergy = new PictureBox { Bounds = new Rectangle(18, 540, 620, 22), BackColor = ThemeHelper.CardBg };
+        _pbEnergy.Paint += PaintEnergy;
 
-        _lblTrack = ThemeHelper.MakeLabel("Track: —", 9.5f, FontStyle.Regular, ThemeHelper.TextLo);
-        _lblTrack.Bounds = new Rectangle(350, 38, 400, 22);
+        _lblEnergy = ThemeHelper.MakeLabel("Energy: 0%", 10f, FontStyle.Bold, ThemeHelper.Cyan);
+        _lblEnergy.Bounds = new Rectangle(18, 566, 200, 22);
 
-        // ── Graph PictureBox ─────────────────────────────────────────────────
-        _pbGraph = new PictureBox { Bounds = new Rectangle(10, 66, 680, 530), BackColor = ThemeHelper.DarkBg };
-        _pbGraph.Paint += OnGraphPaint;
+        _lblMood = ThemeHelper.MakeLabel("Mood: —", 10f, FontStyle.Bold);
+        _lblMood.Bounds = new Rectangle(240, 566, 200, 22);
 
-        // ── Right panel ──────────────────────────────────────────────────────
-        // Control buttons
-        _btnStart  = ThemeHelper.MakeButton("▶ START SIM",  ThemeHelper.Green,   150, 40);
-        _btnStop   = ThemeHelper.MakeButton("■ STOP SIM",   Color.FromArgb(180,30,30), 150, 40);
-        _btnBFS    = ThemeHelper.MakeButton("RUN BFS",      ThemeHelper.Cyan,    150, 34);
-        _btnDFS    = ThemeHelper.MakeButton("RUN DFS",      ThemeHelper.Purple,  150, 34);
-        _btnLight  = ThemeHelper.MakeButton("LIGHT SEQS",   ThemeHelper.Gold,    150, 34);
-        _btnCombos = ThemeHelper.MakeButton("SHOW COMBOS",  ThemeHelper.Pink,    150, 34);
+        // Controls
+        _btnStart = ThemeHelper.MakeButton("▶ START SIM", ThemeHelper.Green,         148, 42); _btnStart.Bounds = new Rectangle(18,  600, 148, 42);
+        _btnStop  = ThemeHelper.MakeButton("■ STOP SIM",  Color.FromArgb(160,30,30), 148, 42); _btnStop.Bounds  = new Rectangle(174, 600, 148, 42);
+        _btnBFS   = ThemeHelper.MakeButton("BFS SPREAD",  ThemeHelper.Cyan,          130, 42); _btnBFS.Bounds   = new Rectangle(330, 600, 130, 42);
+        _btnDFS   = ThemeHelper.MakeButton("DFS EXPLORE", ThemeHelper.Purple,        130, 42); _btnDFS.Bounds   = new Rectangle(468, 600, 130, 42);
+        _btnLight = ThemeHelper.MakeButton("💡 GEN LIGHTS", Color.FromArgb(80,60,0), 140, 42); _btnLight.Bounds = new Rectangle(18,  652, 140, 42);
 
-        _btnStart.Bounds  = new Rectangle(704, 66,  150, 40);
-        _btnStop.Bounds   = new Rectangle(862, 66,  150, 40);
-        _btnBFS.Bounds    = new Rectangle(704, 114, 150, 34);
-        _btnDFS.Bounds    = new Rectangle(862, 114, 150, 34);
-        _btnLight.Bounds  = new Rectangle(704, 156, 150, 34);
-        _btnCombos.Bounds = new Rectangle(862, 156, 150, 34);
+        // Club action buttons
+        var sepA = new Panel { BackColor = ThemeHelper.Gold, Bounds = new Rectangle(18, 700, 620, 1) };
 
-        // Energy display
-        var lEnergy = ThemeHelper.MakeLabel("CLUB ENERGY", 9f, FontStyle.Bold, ThemeHelper.TextLo);
-        lEnergy.Bounds = new Rectangle(704, 202, 160, 18);
-        _lblEnergy = ThemeHelper.MakeLabel("0%", 22f, FontStyle.Bold, ThemeHelper.EnergyLow);
-        _lblEnergy.Bounds = new Rectangle(704, 220, 160, 46);
+        // Right panel
+        var grpR = GB("SIMULATION LOG + EFFECTS", 648, 50, 394, 480);
+        _logBox = ThemeHelper.MakeListBox();
+        _logBox.Bounds = new Rectangle(6, 18, 381, 455);
+        _logBox.HorizontalScrollbar = true;
+        grpR.Controls.Add(_logBox);
 
-        _pbEnergy = new PictureBox { Bounds = new Rectangle(704, 270, 308, 22), BackColor = ThemeHelper.CardBg };
-        _pbEnergy.Paint += OnEnergyPaint;
+        // Club actions (right column)
+        var lblCa = ThemeHelper.MakeLabel("⚡ CLUB ACTIONS", 10f, FontStyle.Bold, ThemeHelper.Gold);
+        lblCa.Bounds = new Rectangle(648, 542, 220, 22);
 
-        // Collections info panel
-        var pInfo = new Panel { Bounds = new Rectangle(704, 300, 308, 130), BackColor = ThemeHelper.PanelBg };
-        var lInfo = ThemeHelper.MakeLabel("LIVE COLLECTIONS", 8.5f, FontStyle.Bold, ThemeHelper.TextLo);
-        lInfo.Location = new Point(6, 4);
-        var lbInfo = ThemeHelper.MakeListBox();
-        lbInfo.Bounds = new Rectangle(4, 22, 298, 100);
-        lbInfo.Name   = "lbInfo";
-        lbInfo.Font   = new Font("Consolas", 7.5f);
-        pInfo.Controls.AddRange(new Control[] { lInfo, lbInfo });
+        _btnDrink = ThemeHelper.MakeButton("🍹 DRINKS",        Color.FromArgb(160, 80,  0), 140, 44); _btnDrink.Bounds = new Rectangle(648, 570, 140, 44); _btnDrink.Font = new Font("Segoe UI", 10f, FontStyle.Bold);
+        _btnMoney = ThemeHelper.MakeButton("💵 TRANSFER",      Color.FromArgb(0,  130, 50), 140, 44); _btnMoney.Bounds = new Rectangle(798, 570, 140, 44); _btnMoney.Font = new Font("Segoe UI", 10f, FontStyle.Bold);
+        _btnVIP   = ThemeHelper.MakeButton("👑 VIP UPGRADE",   Color.FromArgb(120, 30,180), 140, 44); _btnVIP.Bounds   = new Rectangle(648, 624, 140, 44); _btnVIP.Font   = new Font("Segoe UI", 10f, FontStyle.Bold);
 
-        // ── Log ──────────────────────────────────────────────────────────────
-        var lLog = ThemeHelper.MakeLabel("SIMULATION LOG", 8.5f, FontStyle.Bold, ThemeHelper.TextLo);
-        lLog.Bounds = new Rectangle(704, 440, 200, 18);
-        _lbLog = ThemeHelper.MakeListBox();
-        _lbLog.Bounds = new Rectangle(704, 460, 380, 140);
-        _lbLog.HorizontalScrollbar = true;
+        var lblRL = ThemeHelper.MakeLabel("REVENUE:", 9f, FontStyle.Bold, ThemeHelper.TextLo); lblRL.Bounds = new Rectangle(798, 630, 90, 18);
+        _lblRev   = ThemeHelper.MakeLabel("£ 0.00", 16f, FontStyle.Bold, ThemeHelper.Gold);   _lblRev.Bounds   = new Rectangle(798, 650, 200, 26);
 
-        // ── Legend ───────────────────────────────────────────────────────────
-        var pLeg = new Panel { Bounds = new Rectangle(10, 602, 680, 48), BackColor = ThemeHelper.PanelBg };
-        string legText = "●=Zone  ──=Edge  ◆=Crowd Particle  (size=density  glow=energy  color=mood)  |  Screen shake on Peak/Drop";
-        var lLeg = ThemeHelper.MakeLabel(legText, 8f, FontStyle.Italic, ThemeHelper.TextLo);
-        lLeg.Location = new Point(6, 14);
-        pLeg.Controls.Add(lLeg);
-
-        // ── Timers ───────────────────────────────────────────────────────────
-        _drawTimer = new System.Windows.Forms.Timer { Interval = 50 };   // 20 FPS
-        _simTimer  = new System.Windows.Forms.Timer { Interval = 1000 };  // 1 Hz
-
-        _drawTimer.Tick += OnDraw;
-        _simTimer.Tick  += OnSimTick;
-
-        // ── Wire buttons ─────────────────────────────────────────────────────
-        _btnStart.Click  += (_, _) => { _sim.Start(); UpdateStatus(); };
-        _btnStop.Click   += (_, _) => { _sim.Stop();  UpdateStatus(); };
-        _btnBFS.Click    += OnBFS;
-        _btnDFS.Click    += OnDFS;
-        _btnLight.Click  += OnLightSeqs;
-        _btnCombos.Click += OnCombos;
+        // Effect overlay
+        _pbFx = new PictureBox { Bounds = new Rectangle(0,0,1060,760), BackColor = Color.Transparent };
+        _pbFx.Paint += PaintFx;
 
         Controls.AddRange(new Control[] {
-            lbl, _lblStatus, _lblMood, _lblTrack,
-            _pbGraph, _btnStart, _btnStop, _btnBFS, _btnDFS, _btnLight, _btnCombos,
-            lEnergy, _lblEnergy, _pbEnergy, pInfo,
-            lLog, _lbLog, pLeg
+            hdr, _lblStatus,
+            _pbGraph, _pbEnergy, _lblEnergy, _lblMood,
+            _btnStart, _btnStop, _btnBFS, _btnDFS, _btnLight, sepA,
+            grpR,
+            lblCa, _btnDrink, _btnMoney, _btnVIP, lblRL, _lblRev,
+            _pbFx
         });
+
+        _btnStart.Click += OnStart;
+        _btnStop.Click  += OnStop;
+        _btnBFS.Click   += OnBFS;
+        _btnDFS.Click   += OnDFS;
+        _btnLight.Click += OnGenLights;
+        _btnDrink.Click += OnDrinks;
+        _btnMoney.Click += OnMoney;
+        _btnVIP.Click   += OnVIP;
+
+        _pbFx.BringToFront();
     }
 
-    // ─── Particles ────────────────────────────────────────────────────────────
-    private void SeedParticles()
+    // ── Seeding ───────────────────────────────────────────────────────────────
+    private void SeedDots()
     {
-        _particles.Clear();
+        _dots.Clear();
         foreach (var z in _gs.Graph.GetAllZones())
-            for (int i = 0; i < 8; i++)
-                _particles.Add(new Particle(z.Id, z.X, z.Y, _rng));
-    }
-
-    // ─── Timers ───────────────────────────────────────────────────────────────
-    private void OnDraw(object? s, EventArgs e)
-    {
-        _globalPulse += 0.08f * (1 + _ms.Intensity);
-
-        // Screen shake decay
-        if (_shakeDecay > 0)
         {
-            _shakeX = (int)((_rng.NextSingle() * 2 - 1) * _shakeDecay * 5);
-            _shakeY = (int)((_rng.NextSingle() * 2 - 1) * _shakeDecay * 5);
-            _shakeDecay -= 0.1f;
-        }
-        else { _shakeX = _shakeY = 0; }
-
-        if (_highlightFade > 0) _highlightFade -= 0.05f;
-
-        // Light sequence cycling
-        if (_showLightSeqs && _lightSeqs.Count > 0)
-        {
-            _lightSeqIdx = (_lightSeqIdx + 1) % _lightSeqs.Count;
-            var seq = _lightSeqs[_lightSeqIdx];
-            var zones = _gs.Graph.GetAllZones();
-            for (int i = 0; i < Math.Min(seq.Length, zones.Count); i++)
-                zones[i].LightColor = seq[i];
-        }
-
-        // Move particles
-        var zoneMap = _gs.Graph.Zones;
-        foreach (var p in _particles)
-        {
-            if (!zoneMap.TryGetValue(p.ZoneId, out var z)) continue;
-            p.Update(_ms.Intensity, _rng);
-
-            // Spread: occasionally migrate to a connected zone
-            if (_sim.IsRunning && _rng.Next(400) == 0)
+            int count = Math.Max(1, z.CurrentCrowd / 10);
+            for (int i = 0; i < count; i++)
             {
-                var edges = _gs.Graph.GetEdges(p.ZoneId);
-                if (edges.Count > 0)
-                {
-                    var dest = edges[_rng.Next(edges.Count)];
-                    if (zoneMap.TryGetValue(dest.ToId, out var dz))
-                    {
-                        p.ZoneId = dz.Id;
-                        p.HomeX  = dz.X;
-                        p.HomeY  = dz.Y;
-                    }
-                }
+                float angle = (float)_rng.NextDouble() * MathF.PI * 2;
+                float r     = (float)_rng.NextDouble() * 28;
+                _dots.Add(new CrowdDot(z.Id,
+                    z.X + MathF.Cos(angle) * r,
+                    z.Y + MathF.Sin(angle) * r,
+                    (float)(_rng.NextDouble() - 0.5) * 0.8f,
+                    (float)(_rng.NextDouble() - 0.5) * 0.8f,
+                    ThemeHelper.LerpColor(ThemeHelper.Cyan, ThemeHelper.Pink, (float)_rng.NextDouble())));
             }
         }
+    }
+
+    // ── Timers ────────────────────────────────────────────────────────────────
+    private void RenderTick(object? s, EventArgs e)
+    {
+        MoveDots();
+        MovePulses();
+        MoveParticles();
+        if (_shakeTick > 0) { _shakeX = (_rng.NextSingle() - 0.5f) * 5f; _shakeY = (_rng.NextSingle() - 0.5f) * 5f; _shakeTick--; }
+        else { _shakeX = 0; _shakeY = 0; }
+        if (_flash && --_flashTick <= 0) _flash = false;
+
+        // BFS step highlight
+        if (_bfsOrder != null && _bfsStep < _bfsOrder.Length) { _highlightZone = _bfsOrder[_bfsStep++]; if (_bfsStep >= _bfsOrder.Length) { _bfsOrder = null; _highlightZone = -1; } }
+        if (_dfsOrder != null && _dfsStep < _dfsOrder.Length) { _highlightZone = _dfsOrder[_dfsStep++]; if (_dfsStep >= _dfsOrder.Length) { _dfsOrder = null; _highlightZone = -1; } }
 
         _pbGraph.Invalidate();
         _pbEnergy.Invalidate();
-        UpdateInfoPanel();
+        _pbFx.Invalidate();
+        UpdateLabels();
     }
 
-    private void OnSimTick(object? s, EventArgs e)
+    private void SimTick(object? s, EventArgs e)
     {
         _sim.Tick();
-
-        // Screen shake on peak/drop
-        if (_ms.CurrentMood is Mood.Peak or Mood.Drop && _sim.IsRunning)
-            _shakeDecay = Math.Max(_shakeDecay, _ms.Intensity * 1.5f);
-
-        _lblMood.Text      = $"Mood: {_ms.CurrentMood}";
-        _lblMood.ForeColor = MoodColor(_ms.CurrentMood);
-        _lblTrack.Text     = _ms.Current is null ? "Track: —" :
-            $"Track: {_ms.Current.Title}  ◆  {_ms.Current.BPM} BPM";
+        // Trigger screen shake on drop
+        if (_ms.CurrentMood == Mood.Drop && _rng.Next(4) == 0) _shakeTick = 6;
+        // Occasionally spawn light pulses
+        if (_rng.Next(5) == 0)
+        {
+            var zones = _gs.Graph.GetAllZones();
+            if (zones.Count > 0)
+            {
+                var z = zones[_rng.Next(zones.Count)];
+                _pulses.Add(new LightPulse(z.X, z.Y, 10, 70, z.LightColor, 1.0f));
+            }
+        }
     }
 
-    // ─── Graph paint ─────────────────────────────────────────────────────────
-    private void OnGraphPaint(object? s, PaintEventArgs e)
+    // ── Animation helpers ─────────────────────────────────────────────────────
+    private void MoveDots()
+    {
+        var zones = _gs.Graph.Zones;
+        for (int i = 0; i < _dots.Count; i++)
+        {
+            var d = _dots[i];
+            if (!zones.TryGetValue(d.ZoneId, out var z)) continue;
+            float nx = d.X + d.Vx, ny = d.Y + d.Vy;
+            float dx = nx - z.X, dy = ny - z.Y;
+            if (MathF.Sqrt(dx*dx + dy*dy) > 32) { nx = d.X - d.Vx; ny = d.Y - d.Vy; }
+            float jx = (float)(_rng.NextDouble() - 0.5) * 0.3f;
+            float jy = (float)(_rng.NextDouble() - 0.5) * 0.3f;
+            _dots[i] = d with { X = nx, Y = ny, Vx = Math.Clamp(d.Vx + jx, -1.2f, 1.2f), Vy = Math.Clamp(d.Vy + jy, -1.2f, 1.2f) };
+        }
+    }
+
+    private void MovePulses()
+    {
+        for (int i = _pulses.Count - 1; i >= 0; i--)
+        {
+            var p = _pulses[i];
+            _pulses[i] = p with { R = p.R + 2.5f, Alpha = p.Alpha - 0.04f };
+            if (_pulses[i].Alpha <= 0 || _pulses[i].R >= _pulses[i].MaxR) _pulses.RemoveAt(i);
+        }
+    }
+
+    private void MoveParticles()
+    {
+        for (int i = _particles.Count - 1; i >= 0; i--)
+        {
+            var p = _particles[i];
+            _particles[i] = (p.x + p.vx, p.y + p.vy, p.vx * 0.97f, p.vy + 0.08f, p.alpha - 0.018f, p.c, p.sym);
+            if (_particles[i].alpha <= 0) _particles.RemoveAt(i);
+        }
+    }
+
+    // ── Paint ─────────────────────────────────────────────────────────────────
+    private void PaintGraph(object? s, PaintEventArgs e)
     {
         var g  = e.Graphics;
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        int ox = _shakeX, oy = _shakeY;
+        int W = _pbGraph.Width, H = _pbGraph.Height;
 
-        // ── Background gradient ─────────────────────────────────────────────
-        Color bg1 = ThemeHelper.DarkBg;
-        Color bg2 = _ms.CurrentMood switch
+        // Mood background
+        Color bgMood = _ms.CurrentMood switch
         {
-            Mood.Chill   => Color.FromArgb(10, 20, 45),
-            Mood.BuildUp => Color.FromArgb(25, 10, 45),
-            Mood.Peak    => Color.FromArgb(40, 5,  20),
-            Mood.Drop    => Color.FromArgb(40, 20, 0),
-            _            => ThemeHelper.DarkBg
+            Mood.Chill   => Color.FromArgb(0,  15, 40),
+            Mood.BuildUp => Color.FromArgb(25,  0, 50),
+            Mood.Peak    => Color.FromArgb(50,  0, 20),
+            Mood.Drop    => Color.FromArgb(50, 25,  0),
+            _            => ThemeHelper.CardBg
         };
         using var bgBr = new System.Drawing.Drawing2D.LinearGradientBrush(
-            _pbGraph.ClientRectangle, bg1, bg2,
-            System.Drawing.Drawing2D.LinearGradientMode.ForwardDiagonal);
-        g.FillRectangle(bgBr, _pbGraph.ClientRectangle);
+            new Rectangle(0,0,W,H), ThemeHelper.CardBg, bgMood, 90f);
+        g.FillRectangle(bgBr, 0, 0, W, H);
 
-        var zones  = _gs.Graph.GetAllZones();
-        var allEdges = _gs.Graph.GetAllEdges();
+        float sx = _shakeX, sy = _shakeY;
+        g.TranslateTransform(sx, sy);
 
-        // ── Edges ──────────────────────────────────────────────────────────
-        foreach (var edge in allEdges)
+        // Draw edges
+        foreach (var edge in _gs.Graph.GetAllEdges())
         {
             var from = _gs.Graph.GetZone(edge.FromId);
             var to   = _gs.Graph.GetZone(edge.ToId);
             if (from is null || to is null) continue;
-
-            float alpha = 0.3f + edge.Weight * 0.5f;
-            using var pen = new Pen(Color.FromArgb((int)(alpha * 160), ThemeHelper.TextLo), 1.5f)
-            {
-                DashStyle = System.Drawing.Drawing2D.DashStyle.Dash
-            };
-            g.DrawLine(pen, from.X + ox, from.Y + oy, to.X + ox, to.Y + oy);
-
-            // Weight label at midpoint
-            float mx = (from.X + to.X) / 2 + ox;
-            float my = (from.Y + to.Y) / 2 + oy;
-            g.DrawString($"{edge.Weight:F1}", new Font("Segoe UI", 7f),
-                new SolidBrush(Color.FromArgb(100, ThemeHelper.TextLo)), mx - 8, my - 8);
+            int alpha = (int)(60 + edge.Weight * 100);
+            using var pen = new Pen(Color.FromArgb(Math.Clamp(alpha, 0, 220), ThemeHelper.Purple), 1.5f);
+            g.DrawLine(pen, from.X, from.Y, to.X, to.Y);
+            // Weight label
+            float mx = (from.X + to.X) / 2, my = (from.Y + to.Y) / 2;
+            using var wf = new Font("Segoe UI", 7f);
+            g.DrawString($"{edge.Weight:F1}", wf, new SolidBrush(Color.FromArgb(130, ThemeHelper.TextLo)), mx, my);
         }
 
-        // ── Particles ─────────────────────────────────────────────────────
-        foreach (var p in _particles)
+        // Draw light pulses
+        foreach (var p in _pulses)
         {
-            var z = _gs.Graph.GetZone(p.ZoneId);
-            if (z is null) continue;
-            Color pc = Color.FromArgb(180, z.LightColor == Color.DimGray ? Color.White : z.LightColor);
-            using var br = new SolidBrush(pc);
-            g.FillEllipse(br, p.X + ox - 2, p.Y + oy - 2, 4, 4);
+            int a = (int)(p.Alpha * 80);
+            if (a < 5) continue;
+            g.DrawEllipse(new Pen(Color.FromArgb(a, p.C), 2f), p.X - p.R, p.Y - p.R, p.R * 2, p.R * 2);
         }
 
-        // ── Zones ─────────────────────────────────────────────────────────
-        foreach (var z in zones)
+        // Draw crowd dots
+        foreach (var d in _dots)
         {
-            float cx = z.X + ox;
-            float cy = z.Y + oy;
-            Color lc = z.LightColor == Color.DimGray ? ThemeHelper.Purple : z.LightColor;
-            float pulseR = z.PulseRadius;
+            g.FillEllipse(new SolidBrush(Color.FromArgb(200, d.C)), d.X - 3, d.Y - 3, 6, 6);
+        }
 
-            // BFS/DFS highlight
-            float hlBFS = _bfsHighlight.Contains(z.Id) ? _highlightFade : 0;
-            float hlDFS = _dfsHighlight.Contains(z.Id) ? _highlightFade : 0;
-
-            if (hlBFS > 0)
-            {
-                using var br = new SolidBrush(Color.FromArgb((int)(hlBFS * 120), ThemeHelper.Cyan));
-                g.FillEllipse(br, cx - pulseR * 2, cy - pulseR * 2, pulseR * 4, pulseR * 4);
-            }
-            if (hlDFS > 0)
-            {
-                using var br = new SolidBrush(Color.FromArgb((int)(hlDFS * 120), ThemeHelper.Pink));
-                g.FillEllipse(br, cx - pulseR * 1.8f, cy - pulseR * 1.8f, pulseR * 3.6f, pulseR * 3.6f);
-            }
+        // Draw zones
+        foreach (var z in _gs.Graph.GetAllZones())
+        {
+            bool isHL = z.Id == _highlightZone;
+            float r   = z.PulseRadius;
+            Color lc  = z.LightColor == Color.DimGray ? ThemeHelper.Purple : z.LightColor;
+            float intensity = _ms.Intensity;
 
             // Glow rings
-            for (int i = 3; i >= 1; i--)
+            for (int gi = 3; gi >= 1; gi--)
             {
-                float gr = pulseR * (1 + i * 0.5f);
-                int   ga = (int)(40f * _ms.Intensity / i);
-                using var gb = new SolidBrush(Color.FromArgb(ga, lc));
-                g.FillEllipse(gb, cx - gr, cy - gr, gr * 2, gr * 2);
+                float gr = r + gi * 12 * intensity;
+                int   ga = (int)(40 / gi * intensity);
+                g.FillEllipse(new SolidBrush(Color.FromArgb(ga, lc)), z.X - gr, z.Y - gr, gr*2, gr*2);
             }
 
             // Zone body
-            float density = z.CrowdDensity;
-            Color bodyColor = density > 0.8f
-                ? ThemeHelper.LerpColor(lc, Color.OrangeRed, 0.5f)
-                : lc;
+            Color bodyColor = isHL ? Color.White : ThemeHelper.LerpColor(ThemeHelper.PanelBg, lc, 0.5f + intensity * 0.4f);
+            g.FillEllipse(new SolidBrush(bodyColor), z.X - r, z.Y - r, r*2, r*2);
 
-            using var bodyBr = new SolidBrush(Color.FromArgb(220, bodyColor));
-            g.FillEllipse(bodyBr, cx - pulseR, cy - pulseR, pulseR * 2, pulseR * 2);
-
-            // Strobe flash
+            // Strobe effect
             bool strobe = _sim.Lights.Any(l => l.ZoneId == z.Id && l.Strobe);
-            if (strobe && _rng.Next(3) == 0)
+            if (strobe)
             {
-                using var sb = new SolidBrush(Color.FromArgb(100, Color.White));
-                g.FillEllipse(sb, cx - pulseR, cy - pulseR, pulseR * 2, pulseR * 2);
+                int sa = _rng.Next(100, 200);
+                g.FillEllipse(new SolidBrush(Color.FromArgb(sa, Color.White)), z.X - r, z.Y - r, r*2, r*2);
             }
 
             // Border
-            using var borderPen = new Pen(Color.FromArgb(200, Color.White), 1.5f);
-            g.DrawEllipse(borderPen, cx - pulseR, cy - pulseR, pulseR * 2, pulseR * 2);
+            using var pen = new Pen(isHL ? Color.White : lc, isHL ? 3f : 1.5f);
+            g.DrawEllipse(pen, z.X - r, z.Y - r, r*2, r*2);
 
-            // Labels
-            using var nameFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
-            using var statFont = new Font("Segoe UI", 7f);
-            var nameSize = g.MeasureString(z.Name, nameFont);
-            g.DrawString(z.Name, nameFont, Brushes.White, cx - nameSize.Width / 2, cy - nameSize.Height / 2 - 4);
+            // Zone label
+            using var nameFont = new Font("Segoe UI", 7.5f, FontStyle.Bold);
+            var sz  = g.MeasureString(z.Name, nameFont);
+            g.DrawString(z.Name, nameFont, Brushes.White, z.X - sz.Width/2, z.Y - sz.Height/2 - 2);
 
-            string stat = $"{z.CurrentCrowd}/{z.Capacity}  E:{z.Energy:F0}";
-            var statSize = g.MeasureString(stat, statFont);
-            g.DrawString(stat, statFont, new SolidBrush(ThemeHelper.TextLo), cx - statSize.Width / 2, cy + pulseR + 2);
+            string crowd = $"{z.CurrentCrowd}/{z.Capacity}";
+            using var infoFont = new Font("Segoe UI", 6.5f);
+            var isz = g.MeasureString(crowd, infoFont);
+            g.DrawString(crowd, infoFont, new SolidBrush(ThemeHelper.TextLo), z.X - isz.Width/2, z.Y + r + 3);
+
+            // Energy bar under zone
+            float bw = r * 2;
+            float bh = 4;
+            float bx = z.X - r, by = z.Y + r + 14;
+            g.FillRectangle(new SolidBrush(ThemeHelper.CardBg), bx, by, bw, bh);
+            g.FillRectangle(new SolidBrush(ThemeHelper.EnergyColor(z.Energy)), bx, by, bw * z.Energy / 100f, bh);
         }
 
-        // ── Overlay: BFS order ─────────────────────────────────────────────
-        if (_bfsHighlight.Count > 0 && _highlightFade > 0)
-        {
-            string txt = "BFS: " + string.Join("→", _bfsHighlight.Select(id => _gs.Graph.GetZone(id)?.Name?.Split(' ')[0] ?? "?"));
-            g.DrawString(txt, new Font("Consolas", 8f, FontStyle.Bold),
-                new SolidBrush(Color.FromArgb((int)(_highlightFade * 220), ThemeHelper.Cyan)), 8, 8);
-        }
-        if (_dfsHighlight.Count > 0 && _highlightFade > 0)
-        {
-            string txt = "DFS: " + string.Join("→", _dfsHighlight.Select(id => _gs.Graph.GetZone(id)?.Name?.Split(' ')[0] ?? "?"));
-            g.DrawString(txt, new Font("Consolas", 8f, FontStyle.Bold),
-                new SolidBrush(Color.FromArgb((int)(_highlightFade * 220), ThemeHelper.Pink)), 8, 22);
-        }
+        g.ResetTransform();
     }
 
-    // ─── Energy bar paint ─────────────────────────────────────────────────────
-    private void OnEnergyPaint(object? s, PaintEventArgs e)
+    private void PaintEnergy(object? s, PaintEventArgs e)
     {
-        var g  = e.Graphics;
-        var pb = (PictureBox)s!;
-        int w  = pb.Width, h = pb.Height;
+        var g = e.Graphics;
+        int W = _pbEnergy.Width, H = _pbEnergy.Height;
         float energy = _sim.GlobalEnergy;
-        int fw = (int)(w * energy / 100f);
-
-        g.FillRectangle(new SolidBrush(ThemeHelper.CardBg), 0, 0, w, h);
-        if (fw > 0)
+        g.FillRectangle(new SolidBrush(ThemeHelper.CardBg), 0, 0, W, H);
+        int fw = (int)(W * energy / 100f);
+        if (fw > 2)
         {
-            Color c1 = ThemeHelper.EnergyLow;
-            Color c2 = ThemeHelper.EnergyColor(energy);
             using var br = new System.Drawing.Drawing2D.LinearGradientBrush(
-                new Rectangle(0, 0, Math.Max(fw, 1), h), c1, c2,
+                new Rectangle(0,0,fw,H), ThemeHelper.EnergyLow, ThemeHelper.EnergyColor(energy),
                 System.Drawing.Drawing2D.LinearGradientMode.Horizontal);
-            g.FillRectangle(br, 0, 0, fw, h);
+            g.FillRectangle(br, 0, 0, fw, H);
         }
-        g.DrawRectangle(new Pen(ThemeHelper.Purple, 1f), 0, 0, w - 1, h - 1);
+        g.DrawRectangle(new Pen(ThemeHelper.Purple, 1f), 0, 0, W-1, H-1);
     }
 
-    // ─── Button handlers ──────────────────────────────────────────────────────
+    private void PaintFx(object? s, PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        if (_flash)
+        {
+            int a = (int)(_flashTick / 14f * 140);
+            g.FillRectangle(new SolidBrush(Color.FromArgb(a, _flashC)), ClientRectangle);
+        }
+        using var f = new Font("Segoe UI", 16f, FontStyle.Bold);
+        foreach (var (x, y, _, _, alpha, c, sym) in _particles)
+        {
+            int a = (int)(alpha * 255); if (a < 5) continue;
+            g.DrawString(sym, f, new SolidBrush(Color.FromArgb(a, c)), x, y);
+        }
+    }
+
+    // ── Button handlers ───────────────────────────────────────────────────────
+    private void OnStart(object? s, EventArgs e)
+    {
+        _sim.Start(); SeedDots();
+        Flash(ThemeHelper.Green); SoundService.PlayBuildUpTone();
+        _lblStatus.Text = "Simulation RUNNING"; _lblStatus.ForeColor = ThemeHelper.Green;
+    }
+
+    private void OnStop(object? s, EventArgs e)
+    {
+        _sim.Stop();
+        Flash(Color.Red); SoundService.PlayAlertTone();
+        _lblStatus.Text = "Simulation STOPPED"; _lblStatus.ForeColor = ThemeHelper.Pink;
+    }
+
     private void OnBFS(object? s, EventArgs e)
     {
         var zones = _gs.Graph.GetAllZones();
         if (zones.Count == 0) return;
-        _bfsHighlight = _gs.RunBFS(zones[0].Id);
-        _highlightFade = 1.0f;
-        AddLog(_gs.BFSDescription(zones[0].Id));
-        AddLog($"   BFS Queue used internally. Visited: {_bfsHighlight.Count} zones.");
+        var ids = _gs.RunBFS(zones[0].Id);
+        _bfsOrder = ids.ToArray(); _bfsStep = 0;
+        AddLog("BFS: " + string.Join(" → ", ids.Select(id => _gs.Graph.GetZone(id)?.Name ?? $"#{id}")));
+        Flash(ThemeHelper.Cyan); SoundService.PlayBuildUpTone();
+        _gs.SpreadCrowd(zones[0].Id, 0.05f);
     }
 
     private void OnDFS(object? s, EventArgs e)
     {
         var zones = _gs.Graph.GetAllZones();
         if (zones.Count == 0) return;
-        _dfsHighlight = _gs.RunDFS(zones[0].Id);
-        _highlightFade = 1.0f;
-        AddLog(_gs.DFSDescription(zones[0].Id));
-        AddLog($"   DFS recursion depth traversal. Visited: {_dfsHighlight.Count} zones.");
+        var ids = _gs.RunDFS(zones[0].Id);
+        _dfsOrder = ids.ToArray(); _dfsStep = 0;
+        AddLog("DFS: " + string.Join(" → ", ids.Select(id => _gs.Graph.GetZone(id)?.Name ?? $"#{id}")));
+        Flash(ThemeHelper.Purple); SoundService.PlayPeakTone();
     }
 
-    private void OnLightSeqs(object? s, EventArgs e)
+    private void OnGenLights(object? s, EventArgs e)
     {
-        Color[] palette = { Color.Red, Color.Blue, Color.Lime, Color.Magenta, Color.Cyan };
-        _lightSeqs    = AlgorithmService.GenerateLightingSequences(palette, 3, 64);
-        _showLightSeqs = !_showLightSeqs;
-        AddLog(_showLightSeqs
-            ? $"▶ Lighting sequences ACTIVE — {_lightSeqs.Count} combinations (recursive backtracking, palette={palette.Length}, len=3)"
-            : "■ Lighting sequences OFF");
+        Color[] palette = { Color.Magenta, Color.Cyan, Color.Gold, Color.OrangeRed };
+        var seqs = AlgorithmService.GenerateLightingSequences(palette, 3, 24);
+        AddLog($"Generated {seqs.Count} lighting sequences (recursive backtracking)");
+
+        // Apply first sequence to zones
+        var zones = _gs.Graph.GetAllZones();
+        for (int i = 0; i < Math.Min(zones.Count, seqs[0].Length); i++)
+        {
+            zones[i].LightColor = seqs[0][i];
+            _pulses.Add(new LightPulse(zones[i].X, zones[i].Y, 15, 65, seqs[0][i], 0.9f));
+        }
+        Flash(Color.Magenta); SoundService.PlayPeakTone();
+        _lblStatus.Text = $"Generated {seqs.Count} light sequences!"; _lblStatus.ForeColor = ThemeHelper.Pink;
     }
 
-    private void OnCombos(object? s, EventArgs e)
+    // ── Club action buttons ───────────────────────────────────────────────────
+    private void OnDrinks(object? s, EventArgs e)
     {
-        var zones  = _gs.Graph.GetAllZones().Take(4).ToList();
-        var combos = AlgorithmService.Combinations(zones, 2);
-        AddLog($"── Zone Combinations C({zones.Count},2) = {combos.Count} ─────────────────");
-        foreach (var c in combos)
-            AddLog("   ♦ " + string.Join(" + ", c.Select(z => z.Name)));
-
-        var perms = AlgorithmService.Permutations(zones.Take(3).ToList());
-        AddLog($"── Zone Permutations P(3,3) = {perms.Count} ─────────────────");
-        AddLog("   First: " + string.Join("→", perms[0].Select(z => z.Name)));
+        Burst(Color.Goldenrod, 25, "🍹");
+        float bill = 7.5f * _rng.Next(5, 15);
+        _revenue += bill; _lblRev.Text = $"£ {_revenue:F2}";
+        var zones = _gs.Graph.GetAllZones();
+        if (zones.Count > 0) zones[_rng.Next(zones.Count)].Energy = Math.Min(100, zones[0].Energy + 20);
+        AddLog($"🍹 Drinks ordered! +£{bill:F2} revenue | Zone energy boosted");
+        Flash(Color.Goldenrod); SoundService.PlayDrinkSound();
+        _lblStatus.Text = $"Drinks served! +£{bill:F2}"; _lblStatus.ForeColor = ThemeHelper.Gold;
     }
 
-    // ─── Helpers ─────────────────────────────────────────────────────────────
-    private void UpdateStatus()
+    private void OnMoney(object? s, EventArgs e)
     {
-        _lblStatus.Text      = _sim.IsRunning ? "● RUNNING" : "● STOPPED";
-        _lblStatus.ForeColor = _sim.IsRunning ? ThemeHelper.Green : Color.OrangeRed;
-        SeedParticles();
+        string[] syms = { "$", "£", "€", "$$", "£££" };
+        for (int i = 0; i < 40; i++)
+        {
+            float angle = (float)_rng.NextDouble() * MathF.PI * 2;
+            float spd   = 2f + (float)_rng.NextDouble() * 4f;
+            _particles.Add((Width/2f, Height/2f, MathF.Cos(angle)*spd, MathF.Sin(angle)*spd - 2, 1f,
+                ThemeHelper.Green, syms[_rng.Next(syms.Length)]));
+        }
+        float amt = 800f + (float)_rng.NextDouble() * 9200f;
+        _revenue += amt; _lblRev.Text = $"£ {_revenue:F2}";
+        AddLog($"💵 Money Transfer: +£{amt:F2} received! Total: £{_revenue:F2}");
+        Flash(ThemeHelper.Green); SoundService.PlayCashSound();
+        _lblStatus.Text = $"Transfer: +£{amt:F2}!"; _lblStatus.ForeColor = ThemeHelper.Green;
+        _shakeTick = 4;
     }
 
-    private void OnEnergyUpdated(float e)
+    private void OnVIP(object? s, EventArgs e)
     {
-        if (InvokeRequired) { Invoke(() => OnEnergyUpdated(e)); return; }
-        _lblEnergy.Text      = $"{(int)e}%";
-        _lblEnergy.ForeColor = ThemeHelper.EnergyColor(e);
+        Burst(ThemeHelper.Purple, 30, "★");
+        float fee = 200f + (float)_rng.NextDouble() * 1300f;
+        _revenue += fee; _lblRev.Text = $"£ {_revenue:F2}";
+        var vip = _gs.Graph.GetAllZones().FirstOrDefault(z => z.Name.Contains("VIP"));
+        if (vip != null) { vip.Energy = 100; _pulses.Add(new LightPulse(vip.X, vip.Y, 20, 80, ThemeHelper.Gold, 1f)); }
+        AddLog($"👑 VIP Upgrade! +£{fee:F2} | VIP zone maxed");
+        Flash(ThemeHelper.Purple); SoundService.PlayVIPSound();
+        _lblStatus.Text = $"VIP Upgraded! +£{fee:F2}"; _lblStatus.ForeColor = ThemeHelper.Purple;
+        _shakeTick = 3;
     }
 
-    private void UpdateInfoPanel()
+    // ── Helpers ───────────────────────────────────────────────────────────────
+    private void Burst(Color c, int n, string sym)
     {
-        var info = Controls.Find("lbInfo", true).OfType<ListBox>().FirstOrDefault();
-        if (info is null) return;
-        info.Items.Clear();
-        info.Items.Add($"ArrayList   : {AlgorithmService.ZoneArrayList.Count} zones");
-        info.Items.Add($"SortedList  : {AlgorithmService.ZoneSortedList.Count} entries");
-        info.Items.Add($"Hashtable   : {AlgorithmService.CrowdHashtable.Count} crowds");
-        info.Items.Add($"Dictionary  : {AlgorithmService.ZoneDict.Count} zones");
-        info.Items.Add($"Stack (hist): {AlgorithmService.RecentlyPlayed.Count} tracks");
-        info.Items.Add($"Queue (play): {AlgorithmService.PlayQueue.Count} tracks");
-        info.Items.Add($"Graph edges : {_gs.Graph.GetAllEdges().Count}");
-        info.Items.Add($"Particles   : {_particles.Count}");
+        for (int i = 0; i < n; i++)
+        {
+            float angle = (float)_rng.NextDouble() * MathF.PI * 2;
+            float spd   = 1.5f + (float)_rng.NextDouble() * 3.5f;
+            _particles.Add((_pbGraph.Width/2f, _pbGraph.Height/2f,
+                MathF.Cos(angle)*spd, MathF.Sin(angle)*spd - 1.5f, 1f, c, sym));
+        }
     }
+
+    private void Flash(Color c) { _flashC = c; _flash = true; _flashTick = 14; }
 
     private void AddLog(string msg)
     {
-        if (InvokeRequired) { Invoke(() => AddLog(msg)); return; }
-        _lbLog.Items.Insert(0, msg);
-        if (_lbLog.Items.Count > 300) _lbLog.Items.RemoveAt(_lbLog.Items.Count - 1);
+        _logBox.Items.Insert(0, msg);
+        if (_logBox.Items.Count > 300) _logBox.Items.RemoveAt(_logBox.Items.Count - 1);
     }
 
-    private static Color MoodColor(Mood m) => m switch
+    private void UpdateLabels()
     {
-        Mood.Chill   => ThemeHelper.Cyan,
-        Mood.BuildUp => ThemeHelper.Purple,
-        Mood.Peak    => ThemeHelper.Pink,
-        Mood.Drop    => ThemeHelper.Gold,
-        _            => ThemeHelper.TextHi
-    };
+        float e = _sim.GlobalEnergy;
+        _lblEnergy.Text      = $"Energy: {(int)e}%";
+        _lblEnergy.ForeColor = ThemeHelper.EnergyColor(e);
+        _lblMood.Text        = $"Mood: {_ms.CurrentMood}";
+        _lblMood.ForeColor   = _ms.CurrentMood switch
+        {
+            Mood.Chill   => ThemeHelper.Cyan,
+            Mood.BuildUp => ThemeHelper.Purple,
+            Mood.Peak    => ThemeHelper.Pink,
+            Mood.Drop    => ThemeHelper.Gold,
+            _            => ThemeHelper.TextHi
+        };
+    }
+
+    private static GroupBox GB(string t, int x, int y, int w, int h) => new()
+        { Text = t, Location = new Point(x,y), Size = new Size(w,h),
+          ForeColor = ThemeHelper.TextLo, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+          BackColor = ThemeHelper.PanelBg };
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        _drawTimer.Stop();
-        _simTimer.Stop();
-        _sim.Log           -= AddLog;
-        _sim.EnergyUpdated -= OnEnergyUpdated;
+        _renderTimer.Stop(); _simTimer.Stop();
         base.OnFormClosing(e);
-    }
-}
-
-// ─── Particle helper class ────────────────────────────────────────────────────
-internal class Particle
-{
-    public int   ZoneId { get; set; }
-    public float HomeX  { get; set; }
-    public float HomeY  { get; set; }
-    public float X      { get; private set; }
-    public float Y      { get; private set; }
-    private float _vx, _vy;
-
-    public Particle(int zoneId, float homeX, float homeY, Random rng)
-    {
-        ZoneId = zoneId; HomeX = homeX; HomeY = homeY;
-        float angle = rng.NextSingle() * MathF.PI * 2;
-        float r     = rng.NextSingle() * 30f;
-        X = homeX + MathF.Cos(angle) * r;
-        Y = homeY + MathF.Sin(angle) * r;
-        _vx = (rng.NextSingle() - 0.5f) * 2f;
-        _vy = (rng.NextSingle() - 0.5f) * 2f;
-    }
-
-    public void Update(float intensity, Random rng)
-    {
-        float speed = 0.5f + intensity * 2.5f;
-        // Spring toward home with jitter
-        float dx = HomeX - X;
-        float dy = HomeY - Y;
-        _vx += dx * 0.01f + (rng.NextSingle() - 0.5f) * speed;
-        _vy += dy * 0.01f + (rng.NextSingle() - 0.5f) * speed;
-        _vx *= 0.85f;
-        _vy *= 0.85f;
-        X   += _vx;
-        Y   += _vy;
-
-        // Clamp to max orbit
-        float dist = MathF.Sqrt(dx * dx + dy * dy);
-        if (dist > 55f)
-        {
-            X = HomeX + (X - HomeX) * 55f / dist;
-            Y = HomeY + (Y - HomeY) * 55f / dist;
-        }
     }
 }
